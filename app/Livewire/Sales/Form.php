@@ -6,6 +6,7 @@ use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\Customer;
 use App\Models\Product;
+use Carbon\Carbon;
 use Livewire\Component;
 use Livewire\Attributes\On;
 use Illuminate\Support\Facades\DB;
@@ -17,6 +18,7 @@ class Form extends Component
 {
     public ?int $customer_id = null;
     public string $date;
+    public string $date_finish;
     public array $items = [];
     public float $total_amount = 0;
     public ?Sale $sale = null;
@@ -39,7 +41,8 @@ class Form extends Component
         if ($sale && $sale->exists) {
             $this->sale = $sale->load('items');
             $this->customer_id = $sale->customer_id;
-            $this->date = \Carbon\Carbon::parse($sale->date)->format('Y-m-d');
+            $this->date = Carbon::parse($sale->date)->format('Y-m-d');
+            $this->date_finish = $sale->date_finish ? Carbon::parse($sale->date_finish)->format('Y-m-d') : now()->format('Y-m-d');
             $this->status = $sale->status;
             $this->items = $sale->items->map(fn($i) => [
                 'product_id' => $i->product_id,
@@ -51,8 +54,9 @@ class Form extends Component
         } else {
             $this->sale = null;
             $this->date = now()->format('Y-m-d');
+            $this->date_finish = now()->format('Y-m-d');
             $this->items = [];
-            $this->status = null;
+            $this->status = 'em_aberto'; // Status corrigido
             $this->total_amount = 0;
         }
     }
@@ -90,7 +94,8 @@ class Form extends Component
         return [
             'customer_id'            => 'required|exists:customers,id',
             'date'                   => 'required|date',
-            'status'                 => 'nullable|string',
+            'date_finish'            => 'required|date|after_or_equal:date', // Data corrigida
+            'status'                 => ['required', \Illuminate\Validation\Rule::in(array_keys(Sale::statuses()))], // Regra rigorosa
             'items'                  => 'required|array|min:1',
             'items.*.product_id'     => 'required|exists:products,id',
             'items.*.quantity'       => 'required|integer|min:1',
@@ -201,52 +206,18 @@ class Form extends Component
             $dataSale = [
                 'customer_id' => $this->customer_id,
                 'date' => $this->date,
+                'date_finish' => $this->date_finish,
                 'status' => $this->status,
                 'total_amount' => $this->total_amount,
             ];
 
-            $sale = null;
-
             if ($this->sale && $this->sale->exists) {
-                foreach ($this->sale->items as $oldItem) {
-                    Product::where('id', $oldItem->product_id)
-                        ->increment('stock', $oldItem->quantity);
-                }
-
                 $this->sale->update($dataSale);
                 $sale = $this->sale;
-
                 $sale->items()->delete();
             } else {
                 $sale = Sale::create($dataSale);
                 $this->sale = $sale;
-            }
-
-            $requested = [];
-            foreach ($this->items as $it) {
-                $pid = $it['product_id'];
-                $qty = (int) ($it['quantity'] ?? 0);
-                if (! $pid) {
-                    throw ValidationException::withMessages(['items' => 'Produto inválido em um dos itens.']);
-                }
-                $requested[$pid] = ($requested[$pid] ?? 0) + $qty;
-            }
-
-            if (empty($requested)) {
-                throw ValidationException::withMessages(['items' => 'Adicione pelo menos um item com produto válido.']);
-            }
-
-            $productIds = array_keys($requested);
-            $lockedProducts = Product::whereIn('id', $productIds)->lockForUpdate()->get()->keyBy('id');
-
-            foreach ($requested as $pid => $qty) {
-                $prod = $lockedProducts->get($pid);
-                if (! $prod) {
-                    throw ValidationException::withMessages(['items' => "Produto inválido (id: {$pid})."]);
-                }
-                if ($qty > (int) $prod->stock) {
-                    throw ValidationException::withMessages(['items' => "Estoque insuficiente para o produto \"{$prod->name}\". Disponível: {$prod->stock}, solicitado: {$qty}"]);
-                }
             }
 
             foreach ($this->items as $it) {
@@ -260,8 +231,6 @@ class Form extends Component
                     'unit_price' => $unitPrice,
                     'subtotal' => $subtotal,
                 ]);
-
-                $lockedProducts->get($it['product_id'])->decrement('stock', $quantity);
             }
 
             if (in_array('total_amount', $sale->getFillable())) {
